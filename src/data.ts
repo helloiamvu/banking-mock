@@ -48,42 +48,94 @@ export function weeklyInterest(balance: number) {
   return roundMoney(periodInterest(balance, 7))
 }
 
-// Deposit landed Wednesday 23 Sep 2026. Each following Wednesday posts the days
-// since the previous credit. Saturday 10 Oct adds 200k after 3 days of that week
-// (7–9 Oct) and those 200k earn on the remaining 4 days (10–13 Oct). Friday 23 Oct
-// is two days into the next week, so that second 200k is not in a posted credit yet.
-function accrueSavings() {
-  let balance = SAVINGS_DEPOSIT
-  const credits: { when: string; group: string; gross: number; tax: number }[] = []
+// Deposit landed Wednesday 23 Sep 2026. Interest accrues daily (ACT/365) and is
+// credited every Wednesday for the seven days from the previous Wednesday through
+// Tuesday. Saturday 10 Oct adds 200k after 3 days of that week (7–9 Oct) and those
+// 200k earn on the remaining 4 days (10–13 Oct). Friday 23 Oct adds the second 200k.
+// November and December each add one 200k incoming transfer (400k in total), on a
+// random date, regenerated on every page load. The ledger runs through Saturday
+// 26 Dec 2026, so the last posted credit is Wednesday 23 Dec.
+export const MONTHLY_TOP_UP = 200_000
+const LEDGER_TODAY = '2026-12-26'
+const LAST_INTEREST_DAY = '2026-12-22' // Tuesday before the Wednesday 23 Dec credit
 
-  const credit = (when: string, group: string, exact: number) => {
-    const gross = roundMoney(exact)
-    const tax = roundMoney(gross * INTEREST_TAX)
-    credits.push({ when, group, gross, tax })
-    balance = roundMoney(balance + gross - tax)
+const WEEKDAYS = ['Neděle', 'Pondělí', 'Úterý', 'Středa', 'Čtvrtek', 'Pátek', 'Sobota']
+const MONTH_GROUPS: Record<number, string> = { 9: 'Září', 10: 'Říjen', 11: 'Listopad', 12: 'Tento měsíc' }
+
+type Day = { iso: string; when: string; group: string; weekday: number }
+
+function dayInfo(iso: string): Day {
+  const date = new Date(`${iso}T00:00:00Z`)
+  const weekday = date.getUTCDay()
+  const month = date.getUTCMonth() + 1
+  return {
+    iso,
+    weekday,
+    when: `${WEEKDAYS[weekday]} ${date.getUTCDate()}. ${month}.`,
+    group: MONTH_GROUPS[month] ?? `${month}.`,
   }
+}
 
-  credit('Středa 30. 9.', 'Září', periodInterest(balance, 7))
-  credit('Středa 7. 10.', 'Tento měsíc', periodInterest(balance, 7))
+function addDays(iso: string, days: number) {
+  const date = new Date(`${iso}T00:00:00Z`)
+  date.setUTCDate(date.getUTCDate() + days)
+  return date.toISOString().slice(0, 10)
+}
 
-  const beforeTopUp = balance
-  const withTopUp = roundMoney(beforeTopUp + SAVINGS_TOP_UP)
-  const splitGross = roundMoney(periodInterest(beforeTopUp, 3) + periodInterest(withTopUp, 4))
-  const splitTax = roundMoney(splitGross * INTEREST_TAX)
-  credits.push({ when: 'Středa 14. 10.', group: 'Tento měsíc', gross: splitGross, tax: splitTax })
-  balance = roundMoney(withTopUp + splitGross - splitTax)
+function randomInt(max: number) {
+  return Math.floor(Math.random() * max)
+}
 
-  credit('Středa 21. 10.', 'Tento měsíc', periodInterest(balance, 7))
+type Deposit = { id: string; iso: string; amount: number; title: string; letter: string }
+
+function randomMonthDeposits(month: number, lastDay: number): Deposit[] {
+  const parts = [MONTHLY_TOP_UP]
+  const sortedDays = [1 + randomInt(lastDay)]
+  const mm = String(month).padStart(2, '0')
+  return parts
+    .map((amount, i) => ({ amount, day: sortedDays[i] }))
+    .sort((a, b) => b.day - a.day)
+    .map((part, i) => ({
+      id: `s-topup-${month}-${i}`,
+      iso: `2026-${mm}-${String(part.day).padStart(2, '0')}`,
+      amount: part.amount,
+      title: 'Vu Hoang Anh',
+      letter: 'V',
+    }))
+}
+
+const deposits: Deposit[] = [
+  { id: 's-deposit', iso: '2026-09-23', amount: SAVINGS_DEPOSIT, title: 'Osobní', letter: 'O' },
+  { id: 's-topup-10', iso: '2026-10-10', amount: SAVINGS_TOP_UP, title: 'Vu Hoang Anh', letter: 'V' },
+  { id: 's-topup', iso: '2026-10-23', amount: SAVINGS_TOP_UP, title: 'Vu Hoang Anh', letter: 'V' },
+  ...randomMonthDeposits(11, 30),
+  ...randomMonthDeposits(12, Number(LEDGER_TODAY.slice(8, 10))),
+]
+
+type Credit = { iso: string; when: string; group: string; gross: number; tax: number }
+
+function accrueSavings() {
+  let balance = 0
+  let pending = 0
+  const credits: Credit[] = []
+
+  for (let iso = '2026-09-23'; iso <= LEDGER_TODAY; iso = addDays(iso, 1)) {
+    for (const deposit of deposits) if (deposit.iso === iso) balance = roundMoney(balance + deposit.amount)
+    if (iso > LAST_INTEREST_DAY) continue
+    pending += periodInterest(balance, 1)
+    if (dayInfo(iso).weekday === 2) {
+      const gross = roundMoney(pending)
+      const tax = roundMoney(gross * INTEREST_TAX)
+      const posted = dayInfo(addDays(iso, 1))
+      credits.push({ iso: posted.iso, when: posted.when, group: posted.group, gross, tax })
+      balance = roundMoney(balance + gross - tax)
+      pending = 0
+    }
+  }
 
   const gross = roundMoney(credits.reduce((sum, item) => sum + item.gross, 0))
   const tax = roundMoney(credits.reduce((sum, item) => sum + item.tax, 0))
-  return {
-    credits,
-    gross,
-    tax,
-    net: roundMoney(gross - tax),
-    balanceAfterInterest: balance,
-  }
+  return { credits, gross, tax, net: roundMoney(gross - tax), balance }
 }
 
 export const savingsInterest = accrueSavings()
@@ -92,8 +144,7 @@ export function weeklyApy(nominal: number) {
   return (1 + (nominal * 7) / 365) ** (365 / 7) - 1
 }
 
-// balanceAfterInterest already includes the 10 Oct top-up. 23 Oct is still ahead of the next Wednesday.
-export const savingsBalance = roundMoney(savingsInterest.balanceAfterInterest + SAVINGS_TOP_UP)
+export const savingsBalance = savingsInterest.balance
 
 export const accounts: Account[] = [
   { id: 'osobni', name: 'Osobní', number: '1124433013/3030', balance: 206.12, currency: 'CZK', kind: 'current' },
@@ -104,10 +155,8 @@ export const accounts: Account[] = [
 
 export const currentAccounts = accounts.filter((a) => a.kind === 'current')
 
-function interestTxs(when: string): Tx[] {
-  const credit = savingsInterest.credits.find((item) => item.when === when)
-  if (!credit) throw new Error(`missing interest credit ${when}`)
-  const key = when.replaceAll(/[^0-9]/g, '')
+function interestTxs(credit: (typeof savingsInterest.credits)[number]): Tx[] {
+  const key = credit.iso.replaceAll('-', '')
   return [
     {
       id: `s-int-${key}`,
@@ -140,32 +189,38 @@ function interestTxs(when: string): Tx[] {
   ]
 }
 
-const incoming = (id: string, when: string): Tx => ({
-  id,
-  accountId: 'sporeni',
-  title: 'Vu Hoang Anh',
-  subtitle: 'Příchozí úhrada',
-  amount: SAVINGS_TOP_UP,
-  currency: 'CZK',
-  when,
-  group: 'Tento měsíc',
-  letter: 'V',
-  badge: 'in',
-})
-
+// Newest first. On one day, incoming transfers sit above that day's interest and tax.
 const savingsTxs: Tx[] = [
-  incoming('s-topup', 'Pátek 23. 10.'),
-  ...interestTxs('Středa 21. 10.'),
-  ...interestTxs('Středa 14. 10.'),
-  incoming('s-topup-10', 'Sobota 10. 10.'),
-  ...interestTxs('Středa 7. 10.'),
-  ...interestTxs('Středa 30. 9.'),
-  { id: 's-deposit', accountId: 'sporeni', title: 'Osobní', subtitle: 'Příchozí úhrada', amount: SAVINGS_DEPOSIT, currency: 'CZK', when: 'Středa 23. 9.', group: 'Září', letter: 'O', badge: 'in' },
+  ...deposits.map((deposit) => ({
+    iso: deposit.iso,
+    rank: 0,
+    txs: [
+      {
+        id: deposit.id,
+        accountId: 'sporeni',
+        title: deposit.title,
+        subtitle: 'Příchozí úhrada',
+        amount: deposit.amount,
+        currency: 'CZK',
+        when: dayInfo(deposit.iso).when,
+        group: dayInfo(deposit.iso).group,
+        letter: deposit.letter,
+        badge: 'in',
+      } satisfies Tx,
+    ],
+  })),
+  ...savingsInterest.credits.map((credit) => ({ iso: credit.iso, rank: 1, txs: interestTxs(credit) })),
 ]
+  .sort((a, b) => (a.iso === b.iso ? a.rank - b.rank : a.iso < b.iso ? 1 : -1))
+  .flatMap((entry) => entry.txs)
 
 const savingsLedger = roundMoney(savingsTxs.reduce((sum, tx) => sum + tx.amount, 0))
 if (savingsLedger !== savingsBalance) {
   throw new Error(`savings ledger ${savingsLedger} does not match balance ${savingsBalance}`)
+}
+for (const month of ['2026-11', '2026-12']) {
+  const added = deposits.filter((deposit) => deposit.iso.startsWith(month)).reduce((sum, deposit) => sum + deposit.amount, 0)
+  if (added !== MONTHLY_TOP_UP) throw new Error(`${month} deposits ${added} do not add up to ${MONTHLY_TOP_UP}`)
 }
 
 export const txs: Tx[] = [
